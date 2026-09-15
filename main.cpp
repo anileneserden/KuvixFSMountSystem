@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdlib> // system() fonksiyonu için
+#include <vector>  // std::vector kullanımı için eklendi
 #include "include/KMS.hpp"
 
 // 🔹 Hangi dosya sisteminin aktif olduğunu anlamak için enum ekliyoruz
@@ -55,12 +56,15 @@ typedef struct {
     char     volume_name[32];
 } __attribute__((packed)) kryfs_superblock_t;
 
+// Inode yapısı (Tam olarak 64 bayt tutulmalı)
 typedef struct {
-    uint32_t inode_id;
-    char     filename[32];
-    uint32_t size;
-    uint32_t first_block;
-    uint8_t  is_used;
+    uint32_t inode_id;     // 4 bayt
+    char     filename[64]; // 64 bayt
+    uint32_t size;         // 4 bayt
+    uint32_t first_block;  // 4 bayt
+    uint8_t  is_used;      // 1 bayt
+    uint8_t  is_directory; // 1 bayt
+    uint8_t  padding[14];  // Yapıyı tam 88 veya 64 bayta hizalamak için (Eğer kernel tarafında packed ise kalsın)
 } __attribute__((packed)) kryfs_inode_t;
 
 kryfs_superblock_t g_kry_sb;
@@ -129,6 +133,7 @@ static int kms_fuse_getattr(const char* path, struct stat* stbuf, struct fuse_fi
     (void) fi;
     std::memset(stbuf, 0, sizeof(struct stat));
     
+    // Kök Dizin Kontrolü (Her iki dosya sistemi için ortak)
     if (std::strcmp(path, "/") == 0) {
         stbuf->st_mode = S_IFDIR | 0777;
         stbuf->st_uid = 0; 
@@ -138,37 +143,27 @@ static int kms_fuse_getattr(const char* path, struct stat* stbuf, struct fuse_fi
     }
     
     if (g_active_fs == ActiveFS::KryonFS) {
-        const char* fname = path + 1;
-        
-        // Kök dizin kontrolü
-        if (std::strcmp(path, "/") == 0) {
-            stbuf->st_mode = S_IFDIR | 0777;
-            stbuf->st_uid = getuid();
-            stbuf->st_gid = getgid();
-            stbuf->st_nlink = 2;
-            return 0;
+        std::string req_path = path;
+        if (!req_path.empty() && req_path[0] == '/') {
+            req_path = req_path.substr(1);
         }
+
+        // Klasör araması için sonuna '/' ekle
+        std::string dir_req = req_path;
+        if (dir_req.back() != '/') dir_req += "/";
 
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
             if (g_kry_inodes[i].is_used) {
-                // Eşleşme kontrolü (klasörler için sonundaki '/' dikkate alınabilir)
-                std::string stored_name = g_kry_inodes[i].filename;
-                std::string target_name = fname;
-                if (stored_name.back() == '/' && target_name.back() != '/') {
-                    target_name += '/';
-                }
-
-                if (stored_name == target_name) {
-                    stbuf->st_uid = getuid();
-                    stbuf->st_gid = getgid();
-                    stbuf->st_nlink = 1;
-
-                    // Eğer sonu '/' ile bitiyorsa klasördür
-                    if (stored_name.back() == '/') {
-                        stbuf->st_mode = S_IFDIR | 0777;
-                        stbuf->st_size = 0;
+                std::string fname = g_kry_inodes[i].filename;
+                
+                // Tam dosya veya klasör eşleşmesi
+                if (fname == req_path || fname == dir_req) {
+                    if (fname.back() == '/') {
+                        stbuf->st_mode = S_IFDIR | 0755;
+                        stbuf->st_nlink = 2;
                     } else {
                         stbuf->st_mode = S_IFREG | 0644;
+                        stbuf->st_nlink = 1;
                         stbuf->st_size = g_kry_inodes[i].size;
                     }
                     return 0;
@@ -178,7 +173,7 @@ static int kms_fuse_getattr(const char* path, struct stat* stbuf, struct fuse_fi
         return -ENOENT;
     }
 
-    // 🔹 KUVIXFS İÇİN GETATTR (Mevcut kodun)
+    // 🔹 KUVIXFS İÇİN GETATTR
     if (g_active_fs == ActiveFS::KuvixFS) {
         for (int i = 0; i < KVX_MAX_FILES; i++) {
             if (g_kvx_meta.ent[i].used && std::strcmp(g_kvx_meta.ent[i].path, path) == 0) {
@@ -204,17 +199,22 @@ static int kms_fuse_mkdir(const char* path, mode_t mode) {
     (void) mode;
 
     if (g_active_fs == ActiveFS::KryonFS) {
-        const char* dname = path + 1; // Başındaki '/' işaretini kaldır
-        if (std::strlen(dname) >= 31) return -ENAMETOOLONG;
+        // Başındaki '/' işaretini güvenli bir şekilde atla
+        const char* dname = path;
+        while (*dname == '/') dname++;
+
+        if (std::strlen(dname) >= 63) return -ENAMETOOLONG;
 
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
             if (!g_kry_inodes[i].is_used) {
                 g_kry_inodes[i].inode_id = i + 1;
-                std::strncpy(g_kry_inodes[i].filename, dname, 31);
+                
+                std::strncpy(g_kry_inodes[i].filename, dname, 63);
+                g_kry_inodes[i].filename[63] = '\0';
                 
                 // Klasör adının sonunun '/' ile bitmesini garanti et
                 int len = std::strlen(g_kry_inodes[i].filename);
-                if (len > 0 && g_kry_inodes[i].filename[len - 1] != '/' && len < 31) {
+                if (len > 0 && g_kry_inodes[i].filename[len - 1] != '/' && len < 63) {
                     g_kry_inodes[i].filename[len] = '/';
                     g_kry_inodes[i].filename[len + 1] = '\0';
                 }
@@ -231,7 +231,6 @@ static int kms_fuse_mkdir(const char* path, mode_t mode) {
         return -ENOSPC;
     }
 
-    // KuvixFS için mevcut kod...
     for (int i = 0; i < KVX_MAX_FILES; i++) {
         if (!g_kvx_meta.ent[i].used) {
             std::strncpy(g_kvx_meta.ent[i].path, path, 63);
@@ -264,9 +263,11 @@ static int kms_fuse_truncate(const char* path, off_t size, struct fuse_file_info
     (void) fi;
 
     if (g_active_fs == ActiveFS::KryonFS) {
-        const char* fname = path + 1;
+        std::string req_path = path;
+        if (!req_path.empty() && req_path[0] == '/') req_path = req_path.substr(1);
+
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
-            if (g_kry_inodes[i].is_used && std::strcmp(g_kry_inodes[i].filename, fname) == 0) {
+            if (g_kry_inodes[i].is_used && std::string(g_kry_inodes[i].filename) == req_path) {
                 g_kry_inodes[i].size = (uint32_t)size;
                 save_meta();
                 return 0;
@@ -413,41 +414,52 @@ static int kms_fuse_rmdir(const char* path) {
 static int kms_fuse_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
                             off_t offset, struct fuse_file_info* fi, enum fuse_readdir_flags flags) {
     (void) offset; (void) fi; (void) flags;
-    
-    MountPoint* mp = kms.ResolvePath(path);
-    if (!mp) return -ENOENT;
 
     filler(buf, ".", NULL, 0, (fuse_fill_dir_flags)0);
     filler(buf, "..", NULL, 0, (fuse_fill_dir_flags)0);
 
     // 🔹 KRYFS İÇİN READDDIR
     if (g_active_fs == ActiveFS::KryonFS) {
-        std::string current_dir(path);
-        // Eğer kök dizin değilse ve sonu '/' ile bitmiyorsa '/' ekleyelim
-        if (current_dir != "/" && current_dir.back() != '/') {
-            current_dir += "/";
+        std::string req_path = path;
+        
+        if (!req_path.empty() && req_path[0] == '/') {
+            req_path = req_path.substr(1);
         }
+        
+        if (!req_path.empty() && req_path.back() != '/') {
+            req_path += "/";
+        }
+
+        std::cout << "[DEBUG Readdir] Gelen Yol: '" << path << "' (İşlenen req_path: '" << req_path << "')" << std::endl;
 
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
             if (g_kry_inodes[i].is_used) {
-                // Disk üzerindeki inode yolu (örn: "Users/anil/" veya "deneme/")
-                std::string file_path = "/" + std::string(g_kry_inodes[i].filename);
+                std::string fname = g_kry_inodes[i].filename;
+                
+                if (!fname.empty() && fname[0] == '/') {
+                    fname = fname.substr(1);
+                }
 
-                // Eğer dosya/klasör bu dizinin içindeyse (başı current_dir ile eşleşiyorsa)
-                if (file_path.rfind(current_dir, 0) == 0 && file_path != current_dir) {
-                    std::string sub_name = file_path.substr(current_dir.length());
-                    
-                    // Sadece bu dizinin altındakileri listele (iç içe klasörlerin tamamını basma)
-                    size_t slash_pos = sub_name.find('/');
-                    if (slash_pos == std::string::npos || slash_pos == sub_name.length() - 1) {
-                        
-                        // FUSE 'filler' isimlerin sonunda veya içinde '/' KABUL ETMEZ!
-                        if (slash_pos == sub_name.length() - 1) {
-                            sub_name.pop_back(); // FUSE'a verirken sondaki '/' işaretini kaldırıyoruz
+                if (req_path.empty()) {
+                    if (fname.find('/') == std::string::npos) {
+                        filler(buf, fname.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
+                    } else {
+                        size_t first_slash = fname.find('/');
+                        if (first_slash == fname.length() - 1) {
+                            std::string dir_name = fname.substr(0, first_slash);
+                            filler(buf, dir_name.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
                         }
-                        
-                        if (!sub_name.empty()) {
-                            filler(buf, sub_name.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
+                    }
+                } 
+                else {
+                    if (fname.rfind(req_path, 0) == 0 && fname != req_path) {
+                        std::string sub = fname.substr(req_path.length());
+                        size_t slash_pos = sub.find('/');
+                        if (slash_pos == std::string::npos) {
+                            filler(buf, sub.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
+                        } else if (slash_pos == sub.length() - 1) {
+                            sub.pop_back();
+                            filler(buf, sub.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
                         }
                     }
                 }
@@ -456,7 +468,7 @@ static int kms_fuse_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
         return 0;
     }
 
-    // 🔹 KUVIXFS İÇİN READDDIR (Mevcut kodun)
+    // 🔹 KUVIXFS İÇİN READDDIR
     std::string current_dir(path);
     if (current_dir.back() != '/') {
         current_dir += "/";
@@ -482,26 +494,65 @@ static int kms_fuse_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
     return 0;
 }
 
-static int kms_fuse_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
-    (void) mode; (void) fi;
+static int kms_fuse_mknod(const char* path, mode_t mode, dev_t rdev) {
+    (void) mode; (void) rdev;
 
     if (g_active_fs == ActiveFS::KryonFS) {
-        const char* fname = path + 1;
-        if (std::strlen(fname) >= 32) return -ENAMETOOLONG;
+        const char* fname = path;
+        while (*fname == '/') fname++;
+
+        if (std::strlen(fname) >= 64) return -ENAMETOOLONG;
 
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
             if (!g_kry_inodes[i].is_used) {
                 g_kry_inodes[i].inode_id = i + 1;
-                std::strncpy(g_kry_inodes[i].filename, fname, 31);
-                g_kry_inodes[i].filename[31] = '\0';
+                
+                std::strncpy(g_kry_inodes[i].filename, fname, 63);
+                g_kry_inodes[i].filename[63] = '\0';
                 g_kry_inodes[i].size = 0;
                 
-                // 🔹 DÜZELTME: Kernel tarafı ilk dosyayı (index 0) 2. bloktan başlatır. 
-                // Rastgele 10 + ... vermek yerine kernelin format mantığına uyumlu yapıyoruz:
-                g_kry_inodes[i].first_block = 2 + i; 
+                g_kry_inodes[i].first_block = 32 + i; 
                 g_kry_inodes[i].is_used = 1;
                 
                 save_meta();
+                std::cout << "[+] KRYFS Dosya Oluşturuldu (mknod): " << fname << std::endl;
+                return 0;
+            }
+        }
+        return -ENOSPC;
+    }
+
+    return -EINVAL;
+}
+
+static int kms_fuse_create(const char* path, mode_t mode, struct fuse_file_info* fi) {
+    (void) mode; 
+
+    if (g_active_fs == ActiveFS::KryonFS) {
+        // Başındaki '/' işaretini güvenli bir şekilde atla
+        const char* fname = path;
+        while (*fname == '/') fname++;
+
+        if (std::strlen(fname) >= 64) return -ENAMETOOLONG;
+
+        for (int i = 0; i < KRYFS_MAX_INODES; i++) {
+            if (!g_kry_inodes[i].is_used) {
+                g_kry_inodes[i].inode_id = i + 1;
+                
+                std::strncpy(g_kry_inodes[i].filename, fname, 63);
+                g_kry_inodes[i].filename[63] = '\0';
+                g_kry_inodes[i].size = 0;
+                
+                g_kry_inodes[i].first_block = 32 + i; 
+                g_kry_inodes[i].is_used = 1;
+                
+                save_meta();
+                
+                // 🔹 FUSE dosya tanıtıcısını (fh) aktif inode adresine bağla
+                if (fi) {
+                    fi->fh = (uint64_t)&g_kry_inodes[i];
+                }
+
                 std::cout << "[+] KRYFS Dosya Oluşturuldu: " << fname << " (Blok: " << g_kry_inodes[i].first_block << ")" << std::endl;
                 return 0;
             }
@@ -532,17 +583,43 @@ static int kms_fuse_create(const char* path, mode_t mode, struct fuse_file_info*
     return -ENOSPC;
 }
 
+static int kms_fuse_open(const char* path, struct fuse_file_info* fi) {
+    (void) fi;
+    if (g_active_fs == ActiveFS::KryonFS) {
+        std::string req_path = path;
+        if (!req_path.empty() && req_path[0] == '/') req_path = req_path.substr(1);
+
+        for (int i = 0; i < KRYFS_MAX_INODES; i++) {
+            if (g_kry_inodes[i].is_used && std::string(g_kry_inodes[i].filename) == req_path) {
+                return 0;
+            }
+        }
+        return -ENOENT;
+    }
+    return 0;
+}
+
 static int kms_fuse_read(const char* path, char* buf, size_t size, off_t offset,
                          struct fuse_file_info* fi) {
     (void) fi;
     
     if (g_active_fs == ActiveFS::KryonFS) {
-        const char* fname = path + 1;
+        std::string req_path = path;
+        if (!req_path.empty() && req_path[0] == '/') {
+            req_path = req_path.substr(1);
+        }
+
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
-            if (g_kry_inodes[i].is_used && std::strcmp(g_kry_inodes[i].filename, fname) == 0) {
-                if ((uint32_t)offset >= g_kry_inodes[i].size) return 0;
-                if ((uint32_t)offset + size > g_kry_inodes[i].size) {
-                    size = g_kry_inodes[i].size - (uint32_t)offset;
+            if (g_kry_inodes[i].is_used && std::string(g_kry_inodes[i].filename) == req_path) {
+                
+                uint32_t file_size = g_kry_inodes[i].size;
+                std::cout << "[DEBUG Read] Dosya okundu: " << req_path 
+                          << " (Boyut: " << file_size << ", İstenen: " << size 
+                          << ", Offset: " << offset << ")" << std::endl;
+                
+                if ((uint32_t)offset >= file_size) return 0;
+                if ((uint32_t)offset + size > file_size) {
+                    size = file_size - (uint32_t)offset;
                 }
 
                 FILE* f = fopen(g_img_path.c_str(), "rb");
@@ -552,12 +629,15 @@ static int kms_fuse_read(const char* path, char* buf, size_t size, off_t offset,
                 fseek(f, file_pos, SEEK_SET);
                 size_t bytes_read = fread(buf, 1, size, f);
                 fclose(f);
+
+                std::cout << "[DEBUG Read] Diskten okunan bayt: " << bytes_read << std::endl;
                 return bytes_read;
             }
         }
         return -ENOENT;
     }
 
+    // KuvixFS okuma mantığı
     for (int i = 0; i < KVX_MAX_FILES; i++) {
         if (g_kvx_meta.ent[i].used && std::strcmp(g_kvx_meta.ent[i].path, path) == 0) {
             if ((uint32_t)offset >= g_kvx_meta.ent[i].size) return 0;
@@ -584,9 +664,13 @@ static int kms_fuse_write(const char* path, const char* buf, size_t size, off_t 
     (void) fi;
 
     if (g_active_fs == ActiveFS::KryonFS) {
-        const char* fname = path + 1;
+        std::string req_path = path;
+        if (!req_path.empty() && req_path[0] == '/') {
+            req_path = req_path.substr(1);
+        }
+
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
-            if (g_kry_inodes[i].is_used && std::strcmp(g_kry_inodes[i].filename, fname) == 0) {
+            if (g_kry_inodes[i].is_used && std::string(g_kry_inodes[i].filename) == req_path) {
                 FILE* f = fopen(g_img_path.c_str(), "r+b");
                 if (!f) return -EIO;
 
@@ -603,10 +687,10 @@ static int kms_fuse_write(const char* path, const char* buf, size_t size, off_t 
                 fsync(fileno(f));
                 fclose(f);
 
-                // 🔹 KRİTİK: Inode boyutundaki değişimi diske kalıcı olarak kaydet!
+                // 🔹 Inode boyutundaki değişimi ve metayı diske kalıcı olarak kaydet
                 save_meta();
                 
-                std::cout << "[+] KRYFS Yazıldı: " << bytes_written << " bayt (" << path << ")" << std::endl;
+                std::cout << "[+] KRYFS Yazıldı: " << bytes_written << " bayt (" << req_path << ")" << std::endl;
                 return bytes_written;
             }
         }
@@ -669,7 +753,9 @@ static const struct fuse_operations kms_oper = []{
     op.rename   = kms_fuse_rename;
     op.truncate = kms_fuse_truncate; 
     op.readdir  = kms_fuse_readdir;
+    op.mknod    = kms_fuse_mknod;
     op.create   = kms_fuse_create;
+    op.open     = kms_fuse_open;
     op.read     = kms_fuse_read;
     op.write    = kms_fuse_write;
     op.utimens  = kms_fuse_utimens;
@@ -679,7 +765,7 @@ static const struct fuse_operations kms_oper = []{
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         std::cout << "Kullanım:\n"
-                  << "  Mount etmek için:   kms -m /path/to/file.img /path/to/directory\n"
+                  << "  Mount etmek için:   kms -m /path/to/file.img /path/to/directory [-f]\n"
                   << "  Unmount etmek için: kms -u /path/to/directory\n";
         return 1;
     }
@@ -703,30 +789,41 @@ int main(int argc, char* argv[]) {
         g_img_path = argv[2];
         char* mount_dir = argv[3];
 
+        // Terminalden -f girilip girilmediğini kontrol et
+        bool foreground = false;
+        for (int i = 1; i < argc; i++) {
+            if (std::string(argv[i]) == "-f") {
+                foreground = true;
+                break;
+            }
+        }
+
         if (!load_meta()) {
             std::cerr << "[-] HATA: Geçerli bir imaj bulunamadı veya formatı hatalı!" << std::endl;
             return 1;
         }
 
-        // Hangi dosya sistemi aktifse KMS'e ona göre bildiriyoruz
         if (g_active_fs == ActiveFS::KryonFS) {
-            kms.Mount("/", 0, FileSystemType::KuvixFS); // Varsa KRYFS türünü ekleyebilirsin, yoksa şimdilik idare eder
             std::cout << "[*] Aktif Dosya Sistemi: KRYFS" << std::endl;
+            kms.Mount(mount_dir, 0, FileSystemType::KryonFS); // 👈 BU SATIRI EKLE
         } else {
-            kms.Mount("/", 0, FileSystemType::KuvixFS);
             std::cout << "[*] Aktif Dosya Sistemi: KuvixFS" << std::endl;
+            kms.Mount(mount_dir, 0, FileSystemType::KuvixFS); // 👈 BU SATIRI EKLE
         }
 
         std::cout << "[+] " << g_img_path << " imajı " << mount_dir << " konumuna bağlanıyor..." << std::endl;
-
-        char* fuse_argv[] = { 
-            argv[0], 
-            mount_dir, 
-            (char*)"-o", 
-            (char*)"allow_other"
-        };
         
-        int fuse_res = fuse_main(4, fuse_argv, &kms_oper, NULL);
+        // FUSE Argümanlarını doğru sırada oluştur (Mount dizini EN SONDA olmalıdır)
+        std::vector<char*> fuse_argv;
+        fuse_argv.push_back(argv[0]);     // 0: Program adı
+        fuse_argv.push_back((char*)"-s"); // Single-threaded (Hata ayıklama için)
+        if (foreground) {
+            fuse_argv.push_back((char*)"-f"); // Ön planda çalıştır
+        }
+        fuse_argv.push_back(mount_dir);   // ⚠️ Mount dizini mutlaka en sonda olmalı!
+
+        int fuse_res = fuse_main(fuse_argv.size(), fuse_argv.data(), &kms_oper, NULL);
+        std::cout << "[DEBUG] fuse_main sonlandı, çıkış kodu: " << fuse_res << std::endl;
         if (fuse_res != 0) {
             std::cerr << "[-] FUSE Hata Kodu: " << fuse_res << std::endl;
         }
