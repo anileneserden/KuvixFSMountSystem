@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <cstdlib> // system() fonksiyonu için
 #include <vector>  // std::vector kullanımı için eklendi
+#include <set>
 #include "include/KMS.hpp"
 
 // 🔹 Hangi dosya sisteminin aktif olduğunu anlamak için enum ekliyoruz
@@ -142,34 +143,60 @@ static int kms_fuse_getattr(const char* path, struct stat* stbuf, struct fuse_fi
         return 0;
     }
     
-    if (g_active_fs == ActiveFS::KryonFS) {
+   if (g_active_fs == ActiveFS::KryonFS) {
         std::string req_path = path;
         if (!req_path.empty() && req_path[0] == '/') {
             req_path = req_path.substr(1);
         }
 
-        // Klasör araması için sonuna '/' ekle
-        std::string dir_req = req_path;
-        if (dir_req.back() != '/') dir_req += "/";
+        // Eğer kök dizin altındaysak ve boş değilse, normalize et
+        if (!req_path.empty() && req_path.back() != '/') {
+            req_path += "/";
+        }
+
+        // 1. Tam dosya eşleşmesi kontrolü (Dosyalar için sonu '/' ile bitmez)
+        std::string exact_path = req_path;
+        if (!exact_path.empty() && exact_path.back() == '/') {
+            exact_path.pop_back(); // Karşılaştırma için sonundaki slash'ı kaldıralım
+        }
 
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
             if (g_kry_inodes[i].is_used) {
                 std::string fname = g_kry_inodes[i].filename;
-                
-                // Tam dosya veya klasör eşleşmesi
-                if (fname == req_path || fname == dir_req) {
-                    if (fname.back() == '/') {
-                        stbuf->st_mode = S_IFDIR | 0755;
-                        stbuf->st_nlink = 2;
-                    } else {
-                        stbuf->st_mode = S_IFREG | 0644;
-                        stbuf->st_nlink = 1;
-                        stbuf->st_size = g_kry_inodes[i].size;
-                    }
+                if (!fname.empty() && fname[0] == '/') fname = fname.substr(1);
+
+                // Tam dosya eşleşmesi
+                if (fname == exact_path) {
+                    stbuf->st_mode = S_IFREG | 0644;
+                    stbuf->st_nlink = 1;
+                    stbuf->st_size = g_kry_inodes[i].size;
                     return 0;
                 }
             }
         }
+
+        // 2. Klasör veya Ara Dizin Kontrolü (req_path boşsa köktür, yukarıda yakalandı)
+        if (req_path.empty()) {
+            stbuf->st_mode = S_IFDIR | 0755;
+            stbuf->st_nlink = 2;
+            return 0;
+        }
+
+        // Gelen yol, kayıtlı herhangi bir dosyanın prefix'i (başlangıcı) mi? Örn: "Users/" -> "Users/anil/file.txt"
+        for (int i = 0; i < KRYFS_MAX_INODES; i++) {
+            if (g_kry_inodes[i].is_used) {
+                std::string fname = g_kry_inodes[i].filename;
+                if (!fname.empty() && fname[0] == '/') fname = fname.substr(1);
+
+                // Eğer dosya bu dizinin içindeyse, bu path bir klasördür
+                if (fname.rfind(req_path, 0) == 0) {
+                    stbuf->st_mode = S_IFDIR | 0755;
+                    stbuf->st_nlink = 2;
+                    return 0;
+                }
+            }
+        }
+
         return -ENOENT;
     }
 
@@ -418,53 +445,53 @@ static int kms_fuse_readdir(const char* path, void* buf, fuse_fill_dir_t filler,
     filler(buf, ".", NULL, 0, (fuse_fill_dir_flags)0);
     filler(buf, "..", NULL, 0, (fuse_fill_dir_flags)0);
 
-    // 🔹 KRYFS İÇİN READDDIR
+    // 🔹 KRYFS İÇİN READDDIR (Tekilleştirilmiş Versiyon)
     if (g_active_fs == ActiveFS::KryonFS) {
         std::string req_path = path;
-        
-        if (!req_path.empty() && req_path[0] == '/') {
-            req_path = req_path.substr(1);
-        }
-        
-        if (!req_path.empty() && req_path.back() != '/') {
-            req_path += "/";
+        if (req_path == "/") {
+            req_path = "";
+        } else {
+            if (!req_path.empty() && req_path[0] == '/') req_path = req_path.substr(1);
+            if (!req_path.empty() && req_path.back() != '/') req_path += "/";
         }
 
         std::cout << "[DEBUG Readdir] Gelen Yol: '" << path << "' (İşlenen req_path: '" << req_path << "')" << std::endl;
 
+        std::set<std::string> entries; // Mükerrer kayıtları engellemek için set kullanıyoruz
+
         for (int i = 0; i < KRYFS_MAX_INODES; i++) {
             if (g_kry_inodes[i].is_used) {
                 std::string fname = g_kry_inodes[i].filename;
-                
-                if (!fname.empty() && fname[0] == '/') {
-                    fname = fname.substr(1);
-                }
+                if (!fname.empty() && fname[0] == '/') fname = fname.substr(1);
 
                 if (req_path.empty()) {
-                    if (fname.find('/') == std::string::npos) {
-                        filler(buf, fname.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
+                    size_t slash_pos = fname.find('/');
+                    if (slash_pos != std::string::npos) {
+                        entries.insert(fname.substr(0, slash_pos));
                     } else {
-                        size_t first_slash = fname.find('/');
-                        if (first_slash == fname.length() - 1) {
-                            std::string dir_name = fname.substr(0, first_slash);
-                            filler(buf, dir_name.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
-                        }
+                        entries.insert(fname);
                     }
                 } 
                 else {
                     if (fname.rfind(req_path, 0) == 0 && fname != req_path) {
                         std::string sub = fname.substr(req_path.length());
-                        size_t slash_pos = sub.find('/');
-                        if (slash_pos == std::string::npos) {
-                            filler(buf, sub.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
-                        } else if (slash_pos == sub.length() - 1) {
-                            sub.pop_back();
-                            filler(buf, sub.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
+                        if (!sub.empty()) {
+                            size_t slash_pos = sub.find('/');
+                            if (slash_pos != std::string::npos) {
+                                sub = sub.substr(0, slash_pos);
+                            }
+                            entries.insert(sub);
                         }
                     }
                 }
             }
         }
+
+        // Benzersiz öğeleri FUSE'a aktar
+        for (const auto& entry : entries) {
+            filler(buf, entry.c_str(), NULL, 0, (fuse_fill_dir_flags)0);
+        }
+
         return 0;
     }
 
@@ -513,6 +540,7 @@ static int kms_fuse_mknod(const char* path, mode_t mode, dev_t rdev) {
                 
                 g_kry_inodes[i].first_block = 32 + i; 
                 g_kry_inodes[i].is_used = 1;
+                g_kry_inodes[i].is_directory = 0; // Dosya olduğunu net belirtelim
                 
                 save_meta();
                 std::cout << "[+] KRYFS Dosya Oluşturuldu (mknod): " << fname << std::endl;
